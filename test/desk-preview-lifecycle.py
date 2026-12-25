@@ -300,8 +300,7 @@ def typing_preview_stability(page, images, mode='focus-child'):
     text='{{[[TODO]]}} Stable preview v1 30m' if uid=='task-3' else 'Committed text 1'
     active.fill(text)
     page.evaluate('()=>typingProof.markEditor()')
-    page.evaluate('''({uid,text})=>{deskHarness.api.holdNextWatchRegistration('task-3');deskHarness.api.setString(uid,text);}''',{'uid':uid,'text':text})
-    page.wait_for_function('deskHarness.api.watchSnapshot().some(w=>w.uid==="task-3"&&w.state==="held")')
+    hold_new_dependency(page, uid, text)
     settle(page); held=proof()
     assert all(held[k] for k in ['sameImage','sameSibling','sameCheck','sameEditor','sameLayer','sameMounts','sameScroll','sameInputScroll','sameBuffer','sameSelection','sameOtherImage']) and held['height']==initial['height'], {'mode':mode,'initial':initial,'held':held}
     page.evaluate('()=>deskHarness.api.release()')
@@ -333,6 +332,19 @@ def typing_preview_stability(page, images, mode='focus-child'):
     return {'held':held,'final':final,'ime':ime,'graphWrites':0}
 
 
+def hold_new_dependency(page, uid, text):
+    # Existing watches now survive edits. Introduce a temporary descendant
+    # to force a registration, then remove it while admission is pending.
+    page.evaluate('''({uid,text})=>{
+      const api=deskHarness.api;
+      api.holdNextWatchRegistration('pending-child');
+      api.addChild('pending-child','task-3','Pending');
+      api.setString(uid,text);
+    }''', {'uid':uid,'text':text})
+    page.wait_for_function('deskHarness.api.watchSnapshot().some(w=>w.uid==="pending-child"&&w.state==="held")')
+    page.evaluate('()=>deskHarness.api.remove("pending-child")')
+
+
 def retained_image_settlement(page, images):
     # Without ResizeObserver, this specifically exercises the retained image's
     # callback owner while a newer text admission is still pending.
@@ -347,8 +359,7 @@ def retained_image_settlement(page, images):
     open_desk(page); all_loaded(page)
     tile=card(page);tile.scroll_into_view_if_needed();images.wait('/typing-held.png')
     page.evaluate('window.retainedImage=document.querySelector("[data-task-uid=task-3] img")')
-    page.evaluate('''()=>{deskHarness.api.holdNextWatchRegistration('task-3');deskHarness.api.setString('retained-text','Latest text');}''')
-    page.wait_for_function('deskHarness.api.watchSnapshot().some(w=>w.uid==="task-3"&&w.state==="held")')
+    hold_new_dependency(page, 'retained-text', 'Latest text')
     assert page.evaluate('document.querySelector("[data-task-uid=task-3] img")===retainedImage')
     before_decode=assert_geometry(page)
     images.finish('/typing-held.png', TALL_PNG)
@@ -481,13 +492,8 @@ def live_focus_preview(page, images, mode='task'):
 
     page.evaluate('(url) => deskHarness.api.setString("live-image", "Changed image ![](" + url + ")")', HOST + '/live-changed.png')
     verify(True, 'Changed image', '/live-changed.png')
-    # Race a second fold with the new root watch registration. Admission must
-    # reread/retry in the background without touching the active composition.
-    page.evaluate('''() => {
-      deskHarness.api.holdNextWatchRegistration('task-3');
-      deskHarness.api.setString('task-3', '{{[[TODO]]}} Updated live image card 30m');
-    }''')
-    page.wait_for_function('() => deskHarness.api.watchSnapshot().some(w => w.uid === "task-3" && w.state === "held")')
+    # Race a second fold with a new watch registration without touching the composition.
+    hold_new_dependency(page, 'task-3', '{{[[TODO]]}} Updated live image card 30m')
     page.evaluate('() => { deskHarness.api.setOpen("live-group", false); deskHarness.api.release(); }')
     verify(False)
     expect(tile.locator('.rm-desk-tile__title')).to_have_text('Updated live image card 30m')
@@ -707,6 +713,31 @@ def late_editor(page, images):
     expect(page.locator('.nautilus-desk__focus-layer')).to_have_count(0)
     assert page.evaluate('() => deskHarness.api.stats.writes.length') == 0
     return {'lateNativeMountCleaned': True, 'graphWrites': 0}
+
+
+def stable_watch_updates(page, images):
+    prepare(page)
+    page.evaluate('''() => {
+      for (let i = 0; i < 4; i++) deskHarness.api.addChild(`live-row-${i}`, 'task-3', `Line ${i}`);
+    }''')
+    open_desk(page); all_loaded(page)
+    row = card(page).locator('.rm-desk-tile__text').first
+    expect(row).to_have_text('Line 0')
+    settle(page)
+    def calls():
+        return page.evaluate('''() => deskHarness.api.stats.watchEvents.filter(e => e.uid === 'task-3' || e.uid.startsWith('live-row-')).length''')
+    before = calls()
+    for i in range(12):
+        text = f'Updated line {i}'
+        page.evaluate('text=>deskHarness.api.setString("live-row-0",text)', text)
+        expect(row).to_have_text(text)
+    settle(page)
+    delta = calls() - before
+    assert delta == 0, f'{delta} watch registrations/removals for 12 text edits'
+    page.evaluate('()=>deskHarness.api.remove("live-row-0")')
+    expect(row).to_have_text('Line 1')
+    page.wait_for_function('()=>deskHarness.api.watchSnapshot().every(w=>w.uid!=="live-row-0" || w.state==="removed")')
+    return {'edits': 12, 'watchChanges': delta}
 
 
 def admission_reread(page, images):
@@ -1222,7 +1253,7 @@ def run():
               ('watch-rejected-result', lambda p, i: watch_teardown(p, i, 'destroy', 'reject')),
               ('watch-reopen-before-settlement', watch_reopen),
               ('watch-admission-reread', admission_reread), ('watch-page-title', page_title_watch),
-              ('watch-rejection-retry', rejected_preview_retry)]
+              ('watch-rejection-retry', rejected_preview_retry), ('watch-stable-updates', stable_watch_updates)]
     cases += [(f'late-image-{mode}', lambda p, i, mode=mode: late_image(p, i, mode)) for mode in ['fold', 'off', 'destroy']]
     cases += [(f'live-focus-{mode}', lambda p, i, mode=mode: live_focus_preview(p, i, mode))
               for mode in ['task', 'draft', 'no-observer', 'search']]

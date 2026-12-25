@@ -79,7 +79,31 @@ def run():
             page.wait_for_timeout(600)
             expect(page.locator('.nautilus-desk__focus-layer')).to_have_count(0)
             assert not errors, errors
-            print('PASSED: Desk click, double-click, source resolution, keyboard, cancellation and drag suppression')
+            # Exercise the production navigation adapter with the real Desk click path.
+            page.evaluate('''() => { location.hash='#/offline/desk-fixture/page/start';
+              deskHarness.mount({count:3, navigationIntegration:true});
+              deskHarness.api.addChild('embed-entry','plan-desk','{{embed: ((outside-source))}}'); }''')
+            page.wait_for_timeout(100)
+            page.get_by_role('button', name='Open Desk', exact=True).click()
+            expect(page.locator('.nautilus-desk')).to_have_attribute('data-status', 'ready')
+            page.evaluate("window.deskNavigationError='ordinary navigation failure'")
+            card('task-0').dblclick()
+            expect(page.locator('.nautilus-desk__notice')).to_have_text('ordinary navigation failure')
+            page.evaluate("window.deskNavigationError='roamAlphaApi maximum mutation rate limit exceeded: 1500 per 60000 milliseconds'")
+            page.evaluate('layersAdded=0')
+            card('embed-entry').dblclick()
+            page.wait_for_function("location.hash === '#/offline/desk-fixture/page/outside-source'")
+            expect(page.locator('.nautilus-desk__notice')).to_have_text('')
+            assert page.evaluate('deskHarness.api.stats.opened') == [{'uid':'task-0','sidebar':False}, {'uid':'outside-source','sidebar':False}]
+            assert page.evaluate('layersAdded') == 0
+            page.evaluate("window.deskNavigationError=''; deskHarness.api.failNextMove()")
+            card('task-1').get_by_role('button', name='Move to top').click()
+            expect(page.locator('.nautilus-desk__notice')).to_contain_text('Move failed')
+            card('task-2').dblclick()
+            page.wait_for_function('deskHarness.api.stats.opened.length === 3')
+            expect(page.locator('.nautilus-desk__notice')).to_contain_text('Move failed')
+            assert not errors, errors
+            print('PASSED: Desk click, double-click, source resolution, keyboard, cancellation, drag suppression and quota fallback')
         finally:
             browser.close()
 

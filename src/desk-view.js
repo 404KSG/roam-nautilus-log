@@ -310,7 +310,7 @@ export function createDeskView({
         // Content navigation follows the currently requested view. An explicit
         // local-entry edit must not jump away to the source on its way to main.
         const uid = mount?.entryView ? selectedUid : editorTarget(selectedUid).editorUid;
-        showOverview(false); Promise.resolve().then(() => openTask(uid, false)).catch(noticeError);
+        showOverview(false); navigate(uid, false);
       }
     });
     const openEntry = menuAction('Open plan entry', 'document-open', () => {
@@ -370,7 +370,18 @@ export function createDeskView({
       onSwipe: paintSwipe,
     });
     const checkScope = () => { if (inScope()) return true; close(false); return false; };
-    const notice = (text) => { message.textContent = String(text); message.hidden = !text; };
+    let noticeKind = '';
+    let navigationGeneration = 0;
+    const notice = (text, kind = '') => { noticeKind = kind; message.textContent = String(text); message.hidden = !text; };
+    async function navigate(uid, sidebar) {
+      const generation = ++navigationGeneration;
+      try {
+        await openTask(uid, sidebar, () => inScope() && generation === navigationGeneration);
+        if (inScope() && generation === navigationGeneration && noticeKind === 'navigation') notice('');
+      } catch (error) {
+        if (inScope() && generation === navigationGeneration) notice(error?.message || 'Desk could not complete this action.', 'navigation');
+      }
+    }
     const currentCapabilities = () => {
       const next = readDeskCapabilities(roam);
       if (!sameDeskCapabilities(capabilities, next)) capabilities = next;
@@ -1061,7 +1072,7 @@ export function createDeskView({
             if (!checkScope() || folded || mode !== 'overview' || busy || status !== 'ready' || !tile.isConnected) return;
             if (actions?.isRemovalLocked?.(planUid)) { noticeError(new Error('A removal is pending or unconfirmed. Use Refresh before editing.')); return; }
             if (destination === 'preview') showTask(task.uid);
-            else await openTask(editorTarget(task.uid).editorUid, destination === 'sidebar');
+            else await navigate(editorTarget(task.uid).editorUid, destination === 'sidebar');
           };
           tile.addEventListener('click', (event) => {
             if (event.defaultPrevented || event.target.closest('button,input') || event.detail > 1) return;
@@ -1141,23 +1152,32 @@ export function createDeskView({
       schedulePreviews();
     }
     function clearPreviewWatches(uid = null, defer = false) {
-      const entries = uid ? [[uid, previewWatchStops.get(uid) || []]] : [...previewWatchStops.entries()];
+      const entries = uid ? [[uid, previewWatchStops.get(uid)]] : previewWatchStops;
       for (const [key, stops] of entries) {
-        for (const stop of stops) stop(defer);
+        if (!stops) continue;
+        for (const stop of stops.values()) stop(defer);
         previewWatchStops.delete(key);
       }
     }
     function syncPreviewWatches(uid, model) {
-      clearPreviewWatches(uid);
-      const targets = [...new Map((model.watchTargets || []).filter((target) => target?.uid)
-        .map((target) => [`${target.uid}\u0000${(target.fields || []).join(',')}`, target])).values()];
-      const stops = targets.map(target => subscribePreviewWatch(target, () => invalidatePreview(uid)));
+      // Roam charges both watch operations against the same quota as openBlock.
+      // A text edit normally changes no subscriptions, even on a large subtree.
+      const stops = previewWatchStops.get(uid) || new Map();
+      const targets = new Map((model.watchTargets || []).filter(target => target?.uid)
+        .map(target => [`${target.uid}\u0000${previewPattern(target.fields || [])}`, target]));
+      for (const [key, stop] of stops) {
+        if (targets.has(key)) continue;
+        stops.delete(key);
+        stop();
+      }
+      for (const [key, target] of targets) {
+        if (!stops.has(key)) stops.set(key, subscribePreviewWatch(target, () => invalidatePreview(uid)));
+      }
       previewWatchStops.set(uid, stops);
-      return Promise.all(stops.map(stop => stop.ready));
+      return Promise.all([...stops.values()].map(stop => stop.ready));
     }
     function invalidatePreview(uid) {
       if (!checkScope()) return;
-      clearPreviewWatches(uid);
       const card = cards.get(uid);
       if (!card) return;
       previewVersions.set(uid, (previewVersions.get(uid) || 0) + 1);

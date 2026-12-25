@@ -42,6 +42,7 @@ import { installRendererBridge } from './renderer-bridge';
 import { createRendererMigration, createRendererSourceUpgrade } from './renderer-migration';
 import { graphName } from './graph-context';
 import { createDeskView } from "./desk-view";
+import { openDeskMainWindow } from "./desk-navigation-open";
 import { createDeskNotifications } from "./desk-notification";
 import { createChartHelp } from "./chart-help";
 import { createDeskActions } from "./desk-actions";
@@ -912,7 +913,9 @@ async function onload({ extensionAPI }) {
   deskView = createDeskView({
     actions: deskActions,
     notify: (message) => showToast(message, 'warning'),
-    openTask: (uid, sidebar) => sidebar ? openTaskInRightSidebar(uid) : openPrimaryPlan(uid),
+    openTask: (uid, sidebar, isActive) => sidebar ? openTaskInRightSidebar(uid) : openDeskMainWindow(uid, {
+      host: window, open: openPrimaryPlan, isActive: () => currentLoad() && isActive(),
+    }),
     readPlan: planWatchBridge.read,
     watchPlan: planWatchBridge.subscribe,
     readString: readBlockString,
@@ -1125,6 +1128,7 @@ function onunload() {
 
 export {
   createDeskView,
+  openDeskMainWindow,
   createDeskNotifications,
   createDeskActions,
   createTimingRuntime,

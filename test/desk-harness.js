@@ -3,12 +3,13 @@
 import { createDeskView } from '../src/desk-view';
 import { createDeskActions } from '../src/desk-actions';
 import { createPlanWatchBridge } from '../src/plan-watch';
-import { readBlockString, readChildren } from '../src/timing-roam';
+import { readBlockString, readChildren, openPrimaryPlan } from '../src/timing-roam';
+import { openDeskMainWindow } from '../src/desk-navigation-open';
 import { nativeElements } from '../src/desk-native';
 import { projectPull } from './pull-projection.cjs';
 
 let cleanup = () => {};
-function mount({ count = 8, dark = false, editor = true, empty = false, preservePreferences = false, collapsed = false, watchResult = 'undefined', switchControl = false, unifiedView = false, capabilities = null } = {}) {
+function mount({ count = 8, dark = false, editor = true, empty = false, preservePreferences = false, collapsed = false, watchResult = 'undefined', switchControl = false, unifiedView = false, capabilities = null, navigationIntegration = false } = {}) {
   cleanup();
   if (!preservePreferences) for (const key of Object.keys(localStorage)) if (key.startsWith('nautilus-log:desk-view:v1:desk-fixture:') || key.startsWith('nautilus-log:view:v1:desk-fixture:')) localStorage.removeItem(key);
   document.body.classList.toggle('bp3-dark', dark);
@@ -327,9 +328,15 @@ function mount({ count = 8, dark = false, editor = true, empty = false, preserve
     return value;
   };
   let actions = createActions();
+  if (navigationIntegration) roam.ui.mainWindow = { openBlock({ block }) {
+    stats.opened.push({ uid: block.uid, sidebar: false });
+    if (window.deskNavigationError) throw new Error(window.deskNavigationError);
+  } };
   const newView = () => createDeskView({
     actions, readPlan: bridge.read, watchPlan: bridge.subscribe, readString: readBlockString, readChildren,
-    openTask: (uid, sidebar) => stats.opened.push({ uid, sidebar }), getSettings: () => ({ language: 'en', 'todo-duration': 15 }),
+    openTask: (uid, sidebar, isActive) => navigationIntegration && !sidebar
+      ? openDeskMainWindow(uid, { host: window, open: openPrimaryPlan, isActive })
+      : stats.opened.push({ uid, sidebar }), getSettings: () => ({ language: 'en', 'todo-duration': 15 }),
   });
   let desk = newView();
   const addHost = (uid, label, key = uid, sidebar = false, initiallyCollapsed = collapsed) => {
