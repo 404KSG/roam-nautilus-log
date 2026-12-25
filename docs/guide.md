@@ -371,7 +371,9 @@ unfinished input composition or copy the editor's uncommitted buffer into the gr
 - **Native focus editing.** Ordinary tasks and bare references edit their plan-entry UID.
   A supported native `embed-path` card instead opens its verified immediate source UID with
   `renderBlock`, including that source's normal outline and children; it does not open a
-  second wrapper frame. Shift-click follows that default content target. **Open in main window**
+  second wrapper frame. Click a card to preview it. Double-click to open the block directly in
+  the main window, or Shift-click to open it in the sidebar. Both shortcuts use the verified
+  source for supported embeds. **Open in main window**
   follows the source or plan-entry view currently selected in the dialog. The card, order,
   removal, local estimate, notes, CLOCK, and Actual remain on the plan-entry UID. Its **More**
   menu offers **Open plan entry** when that local metadata needs editing (and **Open source** to
@@ -438,13 +440,16 @@ built-in starred/Desk collection.
 
 ### Safe outside-block references
 
-Drag one eligible native Roam block by its bullet from the same window and graph
-onto a Desk card (or the background). Its position does not disqualify it: page
-outlines, sidebars, linked references, query results and embedded outlines use the
-same identified block-leaf path. The nearest block UID must match the synchronously
-captured native payload; a container or page heading is not a block leaf.
-Desk preserves the original block and creates one native block
-embed, `{{embed-path: ((source-uid)) closed}}`, under the current plan. It adds no
+Select one or more blocks in Roam. Drag any selected bullet onto a Desk card or the
+background in the same window and graph. Desk accepts blocks from page outlines,
+sidebars, linked references, query results and embedded outlines. The bullet must
+belong to the native selection. Containers and page headings are not blocks.
+
+For a batch, Desk adds eligible blocks in Roam’s selection order (up to 128 blocks).
+It skips completed blocks and leaves existing cards in place. If Desk cannot confirm
+a write, it stops and keeps the embeds already created. Check the plan before retrying.
+
+For each new card, Desk keeps the original block and creates a native block embed, `{{embed-path: ((source-uid)) closed}}`, under the current plan. It adds no
 TODO marker: plain text stays plain, and an existing task checkbox is not duplicated.
 The source text, parent and children stay untouched; the wrapper follows the source's
 state while CLOCK and local timing remain on the wrapper. Opening a supported stored embed
@@ -468,7 +473,7 @@ Left/right card halves choose
 before/after (mirrored in RTL), with the same native insertion rail and number.
 Background adds after the last unfiltered active task (or first in an empty plan).
 Accepted native transfers use the copy cursor; move-only or link-only transfers
-are not imported. Files, pages, events, ambiguous/multi-block and cross-graph
+are not imported. Files, pages, events, ambiguous selections and cross-graph
 payloads are rejected. A query/embed/renderer container itself remains ineligible;
 this does not reject an eligible block rendered inside that view. Existing source
 content and unfinished-task checks still apply. Nautilus ignores modifier gestures and leaves

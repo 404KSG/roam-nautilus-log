@@ -203,6 +203,11 @@ export function createDeskView({
     let folded = false, parked = false;
     let hiddenSnapshot = null, snapshotPending = false, cardsFrame = null;
     let search = '';
+    let pendingClick = null;
+    const cancelPendingClick = () => {
+      if (pendingClick !== null) host.clearTimeout(pendingClick);
+      pendingClick = null;
+    };
     let capabilities = readDeskCapabilities(roam);
 
     // rm-desk-page owns the native route, including ancestor :has() padding.
@@ -240,6 +245,7 @@ export function createDeskView({
     });
     retryRead.hidden = true;
     const grid = el('div', 'rm-desk-overview rm-desk-overview--masonry nautilus-desk__grid');
+    grid.addEventListener('dragstart', cancelPendingClick, true);
     const empty = el('div', 'rm-desk-card__missing');
     root.append(toolbar, message, retryRead, grid, empty);
     const masonry = createDeskMasonry({ grid, host });
@@ -529,6 +535,7 @@ export function createDeskView({
       updateControls();
     }
     function showOverview(restoreFocus = true) {
+      cancelPendingClick();
       const uid = selectedUid || returnUid;
       if (mode === 'draft') {
         captureDraft();
@@ -554,6 +561,7 @@ export function createDeskView({
       const alreadyHidden = folded;
       folded = next; parked = next && park;
       if (folded) {
+        cancelPendingClick();
         if (alreadyHidden) {
           if (!parked) { clearFooterWatches(null, true); resetPreviews(true); }
           return;
@@ -629,6 +637,7 @@ export function createDeskView({
       }
     }
     function showTask(uid, force = false, caret = null, slide = 0, requestedEditorUid = null) {
+      cancelPendingClick();
       if (!uid || !checkScope() || status !== 'ready' || !tasks.some((task) => task.uid === uid)) return;
       if (actions?.isRemovalLocked?.(planUid)) { noticeError(new Error('A removal is pending or unconfirmed. Use Refresh before editing.')); return; }
       const entryView = requestedEditorUid === uid;
@@ -682,6 +691,7 @@ export function createDeskView({
       });
     }
     function showDraft(slide = 0) {
+      cancelPendingClick();
       if (!checkScope() || busy || status !== 'ready' || !actions) return;
       if (!currentCapabilities().create) { notice("Notes can't be added in this graph."); updateControls(); return; }
       if (actions?.isRemovalLocked?.(planUid)) { noticeError(new Error('A removal is pending or unconfirmed. Use Refresh before editing.')); return; }
@@ -1046,15 +1056,27 @@ export function createDeskView({
           tools.append(top, removeButton);
           footer.append(tools);
           tile.append(open, footer);
-          const activate = (event) => {
-            if (!checkScope() || busy || status !== 'ready') return;
+          const activate = async (destination = 'preview') => {
+            cancelPendingClick();
+            if (!checkScope() || folded || mode !== 'overview' || busy || status !== 'ready' || !tile.isConnected) return;
             if (actions?.isRemovalLocked?.(planUid)) { noticeError(new Error('A removal is pending or unconfirmed. Use Refresh before editing.')); return; }
-            if (event.shiftKey) Promise.resolve().then(() => inScope() && !actions?.isRemovalLocked?.(planUid) && openTask(editorTarget(task.uid).editorUid, true)).catch(noticeError);
-            else showTask(task.uid);
+            if (destination === 'preview') showTask(task.uid);
+            else await openTask(editorTarget(task.uid).editorUid, destination === 'sidebar');
           };
-          tile.addEventListener('click', activate);
+          tile.addEventListener('click', (event) => {
+            if (event.defaultPrevented || event.target.closest('button,input') || event.detail > 1) return;
+            if (event.shiftKey || event.detail === 0) { activate(event.shiftKey ? 'sidebar' : 'preview').catch(noticeError); return; }
+            // Match Roam Desk: a second pointerdown cancels this preview even
+            // if the user holds the button past the single-click deadline.
+            pendingClick = host.setTimeout(() => activate().catch(noticeError), 250);
+          });
+          tile.addEventListener('dblclick', (event) => {
+            if (!event.defaultPrevented && !event.shiftKey && !event.target.closest('button,input')) activate('main').catch(noticeError);
+          });
           open.addEventListener('keydown', (event) => {
-            if (!event.defaultPrevented && !event.isComposing && ['Enter', ' '].includes(event.key)) { event.preventDefault(); activate(event); }
+            if (event.defaultPrevented || event.isComposing || !['Enter', ' '].includes(event.key)) return;
+            event.preventDefault();
+            activate(event.shiftKey ? 'sidebar' : 'preview').catch(noticeError);
           });
           card = { tile, open, images, heading, headingText, lines, footer, tools, source: null, top, removeButton };
           cards.set(task.uid, card);
@@ -1238,6 +1260,7 @@ export function createDeskView({
       catch (_error) { acceptSnapshot({ unavailable: true }); }
     }
     searchInput.addEventListener('input', () => {
+      cancelPendingClick();
       const previous = Boolean(search); search = searchInput.value.trim().toLocaleLowerCase();
       if (previous !== Boolean(search)) resetPreviews();
       renderCards();
@@ -1302,9 +1325,11 @@ export function createDeskView({
       if (!editingHoldUid || selectionFrame !== null) return;
       selectionFrame = host.requestAnimationFrame(() => { selectionFrame = null; if (!closed) refresh(); });
     };
-    const onNavigation = () => { if (checkScope() && mode !== 'overview') showOverview(false); };
+    const cancelEvents = ['pointerdown', 'click', 'keydown', 'blur'];
+    const onNavigation = () => { cancelPendingClick(); if (checkScope() && mode !== 'overview') showOverview(false); };
     const onVisible = () => { if (!folded && document.visibilityState !== 'hidden') refresh(); };
     function close(restoreFocus = true) {
+      cancelPendingClick();
       if (closed) return;
       if (mode === 'draft') captureDraft();
       if (draft && !draft.handedOff) {
@@ -1333,6 +1358,7 @@ export function createDeskView({
       if (compositionFrame !== null) host.cancelAnimationFrame(compositionFrame);
       if (selectionFrame !== null) host.cancelAnimationFrame(selectionFrame);
       document.removeEventListener('keydown', onKey);
+      for (const type of cancelEvents) host.removeEventListener(type, cancelPendingClick, true);
       document.removeEventListener('visibilitychange', onVisible);
       host.removeEventListener('hashchange', onNavigation);
       host.removeEventListener('focus', onVisible);
@@ -1368,6 +1394,7 @@ export function createDeskView({
       syncControl(binding);
       outlineVisibility.setHidden(true);
       document.addEventListener('keydown', onKey);
+      for (const type of cancelEvents) host.addEventListener(type, cancelPendingClick, true);
       document.addEventListener('visibilitychange', onVisible);
       host.addEventListener('hashchange', onNavigation);
       host.addEventListener('focus', onVisible);

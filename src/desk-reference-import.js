@@ -60,14 +60,13 @@ export function freezeReferenceDrop(transfer, originContext, expectedSourceUid) 
   if (!onlyParents || !list || (!onlyParents.length && !list.length)) {
     throw new DeskReferenceImportError('Only native Roam block drags are accepted.', 'invalid-payload');
   }
-  if (onlyParents?.length && list?.length && (onlyParents.length !== 1 || list.length !== 1 || onlyParents[0] !== list[0])) {
-    throw new DeskReferenceImportError('The native block payload is ambiguous. Drag one block at a time.', 'multiple-blocks');
+  // Roam serializes the full selection and its URIs in parallel. The parent
+  // list can omit selected descendants; the grabbed bullet can be any member.
+  const sourceUids = list.length ? list : onlyParents;
+  if (!sourceUids.every(isSafeDeskReferenceUid) || onlyParents.some(uid => !sourceUids.includes(uid))) {
+    throw new DeskReferenceImportError('The native block selection is inconsistent. Start a new drag.', 'invalid-payload');
   }
-  const sourceUid = (onlyParents?.length ? onlyParents : list)?.[0];
-  if (!sourceUid || !(onlyParents?.length === 1 || !onlyParents?.length) || !(list?.length === 1 || !list?.length) || !isSafeDeskReferenceUid(sourceUid)) {
-    throw new DeskReferenceImportError('Drag one readable block at a time.', 'multiple-blocks');
-  }
-  if (expectedSourceUid !== sourceUid) throw new DeskReferenceImportError('The drag source changed. Start a new drag.', 'source-changed');
+  if (!sourceUids.includes(expectedSourceUid)) throw new DeskReferenceImportError('The drag source changed. Start a new drag.', 'source-changed');
   if (!originContext?.graphName || !originContext?.provider) throw new DeskReferenceImportError('The graph changed. Start a new drag.', 'context-changed');
   const uriLines = lines(transfer.getData('roam/roam-uri-list'));
   if (!uriLines?.length) throw new DeskReferenceImportError('Could not confirm the source graph. Nothing was added.', 'invalid-uri');
@@ -75,8 +74,10 @@ export function freezeReferenceDrop(transfer, originContext, expectedSourceUid) 
   if (uris.some(uri => uri.graphName !== originContext.graphName || (originContext.graphType && uri.type !== originContext.graphType))) {
     throw new DeskReferenceImportError('Cross-graph drops are not supported.', 'cross-graph');
   }
-  if (uris.some(uri => uri.uid !== sourceUid)) throw new DeskReferenceImportError('The native Roam link does not match the dragged block.', 'invalid-uri');
-  return Object.freeze({ sourceUid, uris: Object.freeze(uris.map(uri => Object.freeze({ ...uri }))) });
+  if (uris.length !== sourceUids.length || uris.some((uri, i) => uri.uid !== sourceUids[i])) {
+    throw new DeskReferenceImportError('The native Roam links do not match the dragged blocks.', 'invalid-uri');
+  }
+  return Object.freeze(sourceUids);
 }
 
 export function readDeskDropContext(host = globalThis.window) {

@@ -120,11 +120,16 @@ export function createDeskExternalDrop({
     // accept, preventing browser navigation and later Roam graph handlers.
     stopOwned(event);
     if (!captured || !candidateCurrent() || !canAccept() || !hasRoamDropPayload(event.dataTransfer)) {
-      clearCandidate(); say('Could not add this drop. Use one ordinary native Roam block.', true); return;
+      clearCandidate(); say('Drag native Roam blocks by a bullet from this graph.', true); return;
     }
     const effect = cursorFor(event.dataTransfer);
-    if (!effect || !insertion) { clearCandidate(); say('Could not add this drop. Use one ordinary native Roam block.', true); return; }
-    const key = `${planUid}\u0000${captured.uid}`;
+    if (!effect || !insertion) { clearCandidate(); say('Could not add this drop. Try a different position.', true); return; }
+    // Do not collapse different selections dragged by the same bullet. The
+    // action still validates every field independently before issuing writes.
+    let selection;
+    try { selection = event.dataTransfer.getData('roam/block-uid-list') || event.dataTransfer.getData('roam/block-uid-list-only-parents'); }
+    catch (_error) { clearCandidate(); say('Could not read this selection.', true); return; }
+    const key = `${planUid}\u0000${captured.uid}\u0000${selection}`;
     let operation = operations.get(key);
     if (!operation || !sameDeskDropContext(operation.context, captured.context)) {
       const controller = new AbortController();
@@ -142,6 +147,12 @@ export function createDeskExternalDrop({
       operations.set(key, operation);
       const completion = request.then(async result => {
         if (operations.get(key) !== operation || operation.epoch !== epoch || suspended || !canAccept()) return;
+        if (result?.status === 'batch') {
+          const { added, existing, skipped } = result;
+          const counts = [`${added} added`, existing && `${existing} already on Desk`, skipped && `${skipped} ineligible`];
+          outcome(`${counts.filter(Boolean).join(', ')}. Originals kept.`, skipped ? 'warning' : added ? 'success' : 'primary', `import:${captured.uid}:batch`);
+          return;
+        }
         if (result?.status === 'added') {
           outcome('Added embed. Original kept.', 'success', `import:${captured.uid}:added`);
           return;
@@ -176,7 +187,7 @@ export function createDeskExternalDrop({
       completion.finally(() => { if (operations.get(key) === operation) operations.delete(key); });
     }
     clearCandidate();
-    say('Adding embed. Original kept.');
+    say(selection?.includes('\n') ? 'Adding embeds. Originals kept.' : 'Adding embed. Original kept.');
   };
   const keydown = event => { if (event.key === 'Escape' && (candidate || operations.size || messageTimer !== null)) cancelAll(); };
   // A settled operation can still own terminal feedback and a timer.

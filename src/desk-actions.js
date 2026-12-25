@@ -16,7 +16,7 @@ export function createDeskActions({
 } = {}) {
   const guard = runExclusive ? null : createGraphWriteGuard('outline');
   const drafts = new Map();
-  const imports = new Map();
+  const unconfirmedImports = new Set();
   let queue = Promise.resolve();
   let destroyed = false;
   const assertActive = (signal) => {
@@ -164,20 +164,15 @@ export function createDeskActions({
   }, signal);
 
   const importReferenceDrop = ({ planUid, transfer, expectedSourceUid, originContext, insertion, signal } = {}) => {
-    let claim, adapter;
+    let sourceUids, adapter;
     try {
-      claim = freezeReferenceDrop(transfer, originContext, expectedSourceUid);
+      sourceUids = freezeReferenceDrop(transfer, originContext, expectedSourceUid);
       if (typeof originContext?.graphType !== 'string' || !originContext.graphType || typeof originContext?.userUid !== 'string' || !originContext.userUid) {
         throw new DeskReferenceImportError('A complete graph, type, and user context is required for reference imports.', 'context-changed');
       }
       adapter = createModernReferenceAdapter(typeof referenceApi === 'function' ? referenceApi() : referenceApi);
       if (adapter.api !== originContext.provider) throw new DeskReferenceImportError('The graph provider changed. Start a new drag.', 'context-changed');
     } catch (error) { return Promise.reject(error); }
-    const reservationKey = [originContext.graphType, originContext.graphName, planUid, claim.sourceUid].join('\u0000');
-    const existing = imports.get(reservationKey);
-    if (existing?.pending) return existing.pending;
-    const reservation = existing || { attempted: false, pending: null };
-    imports.set(reservationKey, reservation);
     const assertScope = () => {
       assertActive(signal);
       const current = getContext();
@@ -185,14 +180,9 @@ export function createDeskActions({
         throw new DeskReferenceImportError('The graph or user changed. Start a new drag.', 'context-changed');
       }
     };
-    // The native payload is already frozen. Reconcile prior removal receipts
-    // read-only BEFORE entering the import lane: verifyPending owns that lane
-    // too, and nesting it inside the import would deadlock. Never reissue writes.
-    const pending = Promise.resolve().then(() => {
-      assertScope();
-      return removal.verifyPending(planUid);
-    }).then(() => exclusive(async () => {
-      const assertContext = () => { assertScope(); removal.assertPlanClear(planUid); };
+    const assertContext = () => { assertScope(); removal.assertPlanClear(planUid); };
+    const importOne = async (sourceUid, insertion) => {
+      const reservationKey = [originContext.graphType, originContext.graphName, planUid, sourceUid].join('\u0000');
       const entity = async (uid) => readStrictReferenceEntity(adapter, uid);
       const activeTask = (row) => {
         const item = resolveTaskInstance({
@@ -201,7 +191,6 @@ export function createDeskActions({
         });
         return item.kind === 'task' && item.status === 'TODO' && item.title && item.title !== '(untitled)';
       };
-      const sourceUid = claim.sourceUid;
       const canonical = canonicalDeskEmbed(sourceUid);
       const bareReference = canonicalDeskReference(sourceUid);
       // Older releases emitted a local TODO before a bare reference. Both old
@@ -254,7 +243,7 @@ export function createDeskActions({
         if (!row) return null;
         // Once this exact graph wrapper is observed, it is no longer an
         // unresolved private write. A later confirmed removal may re-add it.
-        imports.delete(reservationKey);
+        unconfirmedImports.delete(reservationKey);
         return { status: 'existing-reference', sourceUid, wrapperUid, order: row.order, sourceFingerprint, movable: deskCarrierUid(row.string) === sourceUid };
       };
       const observeReservedReference = async (candidateRows) => {
@@ -264,7 +253,7 @@ export function createDeskActions({
       };
       // An external edit may put the source itself alongside a late wrapper.
       // Observe the issued create before either duplicate no-op can return.
-      if (reservation.attempted) {
+      if (unconfirmedImports.has(reservationKey)) {
         const adopted = await observeReservedReference(rows);
         if (adopted) return adopted;
       }
@@ -303,7 +292,7 @@ export function createDeskActions({
       if (rows.some(row => row.uid === sourceUid)) return { status: 'existing-source', sourceUid };
       const refreshedDuplicate = rows.find(row => simpleReference(row) && activeTask(row));
       if (refreshedDuplicate) return { status: 'existing-reference', sourceUid, wrapperUid: refreshedDuplicate.uid, order: refreshedDuplicate.order, sourceFingerprint, movable: deskCarrierUid(refreshedDuplicate.string) === sourceUid };
-      if (reservation.attempted) {
+      if (unconfirmedImports.has(reservationKey)) {
         throw new DeskReferenceImportError('Could not confirm the reference. Check this plan before retrying.', 'unconfirmed');
       }
       assertEmbedAncestry(adapter, sourceUid, planUid);
@@ -335,7 +324,7 @@ export function createDeskActions({
         assertContext();
         // Once the host create starts, an absent wrapper is ambiguous. Retain
         // this reservation until readback resolves; do not retry or mint a UID.
-        reservation.attempted = true;
+        unconfirmedImports.add(reservationKey);
         await adapter.create({ uid: wrapperUid, parentUid: planUid, order, string: canonical, open: true });
       } catch (error) { failure = error; }
       assertContext();
@@ -356,12 +345,39 @@ export function createDeskActions({
       // A confirmed wrapper is graph state, not a private import latch. A
       // later drop will find it as a duplicate, or create this same ID after a
       // confirmed childless-wrapper removal.
-      imports.delete(reservationKey);
+      unconfirmedImports.delete(reservationKey);
       return { status: 'added', sourceUid, wrapperUid, order };
+    };
+
+    // verifyPending also takes the outline lock. Run it once outside the lock,
+    // then keep the entire selection in one turn of the write queue.
+    return Promise.resolve().then(() => {
+      assertScope();
+      return removal.verifyPending(planUid);
+    }).then(() => exclusive(async () => {
+      if (sourceUids.length === 1) return importOne(sourceUids[0], insertion);
+      const result = { status: 'batch', added: 0, existing: 0, skipped: 0 };
+      let next = insertion;
+      for (const uid of sourceUids) {
+        try {
+          const item = await importOne(uid, next);
+          if (item.status === 'added') {
+            result.added++;
+            // A fixed 'after' target would reverse the batch. Only advance
+            // past a confirmed new wrapper, never move existing cards.
+            next = { kind: 'after', targetUid: item.wrapperUid };
+          } else result.existing++;
+        } catch (error) {
+          assertContext();
+          if (error instanceof DeskReferenceImportError && ['source-completed', 'not-a-task', 'invalid-source'].includes(error.code)) {
+            result.skipped++;
+            continue;
+          }
+          throw new DeskReferenceImportError(`Confirmed ${result.added} of ${sourceUids.length} new embeds. Import stopped. Check the plan before retrying.`, error.code || 'unconfirmed');
+        }
+      }
+      return result;
     }, signal));
-    reservation.pending = pending;
-    pending.finally(() => { if (reservation.pending === pending) reservation.pending = null; }).catch(() => {});
-    return pending;
   };
 
   const beginDraft = (planUid) => {
@@ -425,6 +441,6 @@ export function createDeskActions({
     isRemovalLocked: planUid => removal.isBlocked(planUid),
     verifyPendingRemovals: planUid => removal.verifyPending(planUid),
     releaseDraft: (uid) => drafts.delete(uid),
-    destroy: () => { destroyed = true; removal.destroy(); guard?.destroy(); drafts.clear(); imports.clear(); },
+    destroy: () => { destroyed = true; removal.destroy(); guard?.destroy(); drafts.clear(); unconfirmedImports.clear(); },
   };
 }

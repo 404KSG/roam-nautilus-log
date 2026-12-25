@@ -372,6 +372,68 @@ test('malformed reserved UID occupancy is not mistaken for an absent block', asy
   assert.deepEqual(f.entities.get(WRAPPER), before);
 });
 
+const selection = (uids, overrides = {}) => transfer({
+  onlyParents: uids.join('\r\n'), list: uids.join('\r\n'),
+  uri: uids.map(uid => `roam:///#/app/desk-fixture/page/${uid}`).join('\r\n'), ...overrides,
+});
+
+test('multi-drop freezes the full native selection, preserves order and never moves the sources', async t => {
+  const uids = ['source-2', SOURCE, 'source-3', 'source-4'];
+  for (const [kind, start] of [['before', 0], ['after', 3], ['background', 4]]) await t.test(kind, async () => {
+    const f = await fixture({ realUid: true, project: true });
+    for (const uid of uids) if (uid !== SOURCE) nestedSource(f, uid, `Task ${uid}`);
+    const before = clone(uids.map(uid => f.entities.get(uid)));
+    const payload = selection(uids);
+    const pending = f.call({ transfer: payload, insertion: { kind, targetUid: 'target-a' } });
+    payload.getData = () => { throw new Error('drop has ended'); };
+    const result = await pending;
+    assert.equal(result.added, 4);
+    assert.deepEqual(f.rows.slice(start, start + 4).map(row => row.string), uids.map(uid => `{{embed-path: ((${uid})) closed}}`));
+    assert.deepEqual(uids.map(uid => f.entities.get(uid)), before);
+    assert.equal((await f.call({ transfer: selection(uids) })).existing, 4);
+    assert.equal(f.writes.length, 4);
+  });
+});
+
+test('multi-drop skips already present and completed blocks without reordering them', async () => {
+  const f = await fixture({ realUid: true });
+  nestedSource(f, 'source-2', '{{[[DONE]]}} Completed');
+  nestedSource(f, 'source-3', 'New task');
+  addStrictWrapper(f, embedCanonical);
+  const result = await f.call({ transfer: selection([SOURCE, 'source-2', 'source-3']) });
+  assert.deepEqual(result, { status: 'batch', added: 1, existing: 1, skipped: 1 });
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].string, '{{embed-path: ((source-3)) closed}}');
+  assert.equal(f.rows[0].uid, WRAPPER);
+});
+
+test('multi-drop rejects inconsistent selection evidence before writing even the first block', async () => {
+  const uids = [SOURCE, 'source-2'];
+  for (const payload of [selection(uids, { onlyParents: 'source-3' }), selection(uids, { uri: `roam:///#/app/desk-fixture/page/${SOURCE}\nroam:///#/app/elsewhere/page/source-2` }),
+    selection(uids, { uri: selection(uids.slice().reverse()).getData('roam/roam-uri-list') }), selection(['source-2', 'source-3'])]) {
+    const f = await fixture({ realUid: true });
+    nestedSource(f, 'source-2', 'Second');
+    nestedSource(f, 'source-3', 'Third');
+    await assert.rejects(f.call({ transfer: payload }));
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('multi-drop stops after unconfirmed create and retry does not issue another write', async () => {
+  const f = await fixture({ realUid: true });
+  nestedSource(f, 'source-2', 'Second');
+  nestedSource(f, 'source-3', 'Third');
+  const send = () => f.call({ transfer: selection([SOURCE, 'source-2', 'source-3']) });
+  const create = f.provider().data.block.create;
+  f.provider().data.block.create = async request => {
+    if (f.writes.length) f.setCreateMode('no-op');
+    return create(request);
+  };
+  await assert.rejects(send(), /1 of 3/);
+  await assert.rejects(send(), /confirm/i);
+  assert.equal(f.writes.length, 2);
+});
+
 test('unsupported payload matrix fails before create', async t => {
   const cases = {
     'multiple parent UIDs': { onlyParents: `${SOURCE}\nsource-2` },

@@ -78,6 +78,7 @@ export function createDeskDrag({ grid, canDrag, move, nudge, feedback, host = gl
   const events = [['dragstart', start], ['dragover', over], ['drop', drop], ['dragleave', leave], ['dragend', end], ['keydown', key], ['pointerdown', pointerDown]];
   for (const [name, listener] of events) grid.addEventListener(name, listener);
   grid.addEventListener('click', click, true);
+  grid.addEventListener('dblclick', click, true);
   host?.addEventListener?.('blur', blur);
   return {
     cancel, reconcile,
@@ -85,6 +86,7 @@ export function createDeskDrag({ grid, canDrag, move, nudge, feedback, host = gl
       cancel();
       for (const [name, listener] of events) grid.removeEventListener(name, listener);
       grid.removeEventListener('click', click, true);
+      grid.removeEventListener('dblclick', click, true);
       host?.removeEventListener?.('blur', blur);
     },
   };

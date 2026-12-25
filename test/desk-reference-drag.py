@@ -138,6 +138,39 @@ def run():
                 assert snapshots()==before
             check('positioned-duplicate-revalidates-and-moves-only-its-wrapper',duplicate_moves_wrapper_only)
 
+            def multi_drag():
+                mount(); before = snapshots()
+                uids = ['outside-source', LEAF, 'another-source', 'reference-middle']
+                # Simulate Roam's dragstart producer; let Chromium run the drag
+                # from the second bullet and restrict DataTransfer after drop.
+                bullet = page.locator('#fixture-external-outline .rm-bullet')
+                bullet.evaluate(r'''(node, uids) => {
+                  node.style.cssText = 'position:fixed;left:60px;top:360px;display:block;width:24px;height:24px;user-select:none';
+                  node.draggable = true;
+                  node.addEventListener('dragstart', ({dataTransfer: dt}) => {
+                    dt.effectAllowed = 'copyMove';
+                    dt.setData('roam/block-uid-list-only-parents', uids.join('\r\n'));
+                    dt.setData('roam/block-uid-list', uids.join('\r\n'));
+                    dt.setData('roam/roam-uri-list', uids.map(uid => `roam:///#/app/desk-fixture/page/${uid}`).join('\r\n'));
+                  });
+                }''', uids)
+                target = page.locator('.nautilus-desk__card[data-task-uid="task-0"]')
+                target.scroll_into_view_if_needed()
+                box = target.bounding_box()
+                bullet.hover(timeout=3000)
+                page.mouse.down()
+                page.mouse.move(box['x'] + 10, box['y'] + 12, steps=20)
+                page.mouse.move(box['x'] + 12, box['y'] + 12)
+                page.mouse.up()
+                expect(page.locator('.nautilus-desk__drop-status')).to_contain_text('4 added')
+                assert page.evaluate('deskHarness.api.children("plan-desk").slice(0,4).map(row=>row.uid)') == ['ref-' + uid for uid in uids]
+                assert snapshots() == before
+                assert page.evaluate('deskHarness.api.stats.writes.map(row=>row.type)') == ['create'] * 4
+                card().dblclick()
+                assert page.evaluate('deskHarness.api.stats.opened') == [{'uid':LEAF, 'sidebar':False}]
+                expect(page.locator('.nautilus-desk__focus-layer')).to_have_count(0)
+            check('one-gesture-adds-four-ordered-embeds-and-double-click-opens-the-source', multi_drag)
+
             def change_before_duplicate_move():
                 mount();drag();expect(card()).to_be_visible()
                 page.evaluate('''()=>{const pull=roamAlphaAPI.data.pull;window.referenceOriginalPull=pull;let changed=false;
