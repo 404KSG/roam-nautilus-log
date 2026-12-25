@@ -203,6 +203,7 @@ export function createDeskView({
     let folded = false, parked = false;
     let hiddenSnapshot = null, snapshotPending = false, cardsFrame = null;
     let search = '';
+    let beforeSearch = null;
     let pendingClick = null;
     const cancelPendingClick = () => {
       if (pendingClick !== null) host.clearTimeout(pendingClick);
@@ -876,7 +877,11 @@ export function createDeskView({
         const keys = value => JSON.stringify((value.watchTargets || []).map(t => [t.uid, [...t.fields].sort()]).sort((a, b) => a[0].localeCompare(b[0])));
         let admitted = false;
         for (let attempt = 0; attempt < 3; attempt++) {
-          await syncPreviewWatches(uid, model);
+          // A synchronous read under already-admitted watches has no
+          // registration gap. Only a new/pending watch needs a second pull.
+          const registration = syncPreviewWatches(uid, model);
+          if (!registration) { admitted = true; break; }
+          await registration;
           if (!current()) return;
           const after = read();
           if (keys(model) === keys(after)) { model = after; admitted = true; break; }
@@ -902,7 +907,7 @@ export function createDeskView({
         if (current()) {
           const known = error.code === 'preview-resource-limit' ? [{ uid, fields: ['block/string', 'block/open', 'block/children'] }]
             : error.watchTargets || model?.watchTargets;
-          if (known?.length) syncPreviewWatches(uid, { watchTargets: known }).catch(() => {});
+          if (known?.length) syncPreviewWatches(uid, { watchTargets: known })?.catch(() => {});
           previews.set(uid, { root: { text: '', status: null }, rows: [], images: [], more: false, searchText: '', searchIncomplete: true, error: true });
           previewDirty.delete(uid); previewReadmission.delete(uid);
           card.tile.dataset.previewState = 'error'; clearPreview(card.images, card.lines);
@@ -971,6 +976,14 @@ export function createDeskView({
       const refresh = () => {
         if (footerProvenance.get(task.uid) !== record) return;
         const live = tasks.find(row => row.uid === task.uid);
+        if (live && !record.watchFailed) {
+          const current = readFooterProvenance(sourceUid);
+          if (current.pageUid === record.pageUid) {
+            record.title = current.title;
+            renderFooterProvenance(cards.get(task.uid), current.title);
+            return;
+          }
+        }
         clearFooterWatches(task.uid);
         if (live) syncFooterProvenance(live);
       };
@@ -1174,7 +1187,9 @@ export function createDeskView({
         if (!stops.has(key)) stops.set(key, subscribePreviewWatch(target, () => invalidatePreview(uid)));
       }
       previewWatchStops.set(uid, stops);
-      return Promise.all([...stops.values()].map(stop => stop.ready));
+      const pending = [...stops.values()].filter(stop => !stop.active);
+      if (!pending.length) return null;
+      return Promise.all(pending.map(stop => stop.ready.then(() => { stop.active = true; })));
     }
     function invalidatePreview(uid) {
       if (!checkScope()) return;
@@ -1282,7 +1297,26 @@ export function createDeskView({
     searchInput.addEventListener('input', () => {
       cancelPendingClick();
       const previous = Boolean(search); search = searchInput.value.trim().toLocaleLowerCase();
-      if (previous !== Boolean(search)) resetPreviews();
+      if (previous !== Boolean(search)) {
+        // Keep live, verified cards in place. Invalidate in-flight reads from
+        // the old mode; never reuse a dirty, failed or incomplete projection.
+        if (search) beforeSearch = new Set(previews.keys());
+        previewEpoch++;
+        previewQueue.clear();
+        for (const uid of previewLoading.keys()) previewDirty.add(uid);
+        previewLoading.clear();
+        for (const [uid, card] of cards) {
+          const model = previews.get(uid);
+          if (!search && (!beforeSearch?.has(uid) || model?.searchOnly || !model || model.error)) {
+            // Restore lazy loading for offscreen cards and release any
+            // dependencies that belonged exclusively to this search.
+            clearPreviewWatches(uid);
+            previews.delete(uid);
+            clearPreview(card.images, card.lines);
+          } else if (!model?.searchReady) previewDirty.add(uid);
+        }
+        if (!search) beforeSearch = null;
+      }
       renderCards();
     });
     const onKey = (event) => {

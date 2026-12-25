@@ -1,6 +1,7 @@
 const { createDeskGraphReader, validUid, bytes, membership } = require('./desk-graph-read');
 const { CARRIER_SOURCE, deskCarrierUid, deskCodeSegments } = require('./desk-carrier');
 const DESK_PREVIEW_ROWS = 11;
+const SEARCH_REUSE_BYTES = 16 * 1024;
 const LIMITS = Object.freeze({ nodes: 1024, children: 1024, membership: 4096, watches: 4096,
   referenceDepth: 64, references: 128, expansions: 1024, bytes: 2 * 1024 * 1024, images: 256 });
 function previewError(message = 'Preview unavailable.') { return Object.assign(new Error(message.startsWith('Preview unavailable') ? message : `Preview unavailable: ${message}`), { code: 'preview-unavailable' }); }
@@ -169,7 +170,20 @@ function buildDeskFullPreview({ uid, adapter, rootString, search = false, limit 
       }
     }
     const rows = pruneDeskPreviewRows(rendered); let searchText = root.text, searchIncomplete = false;
-    if (search) {
+    // Search covers the title and direct children only. If every direct row
+    // was already parsed, those exact strings and watches serve both modes.
+    // Keep the original bounded search path for large or truncated trees.
+    const directRows = rendered.filter(row => row.depth === 1);
+    const shared = directRows.length === direct.length && state.sourceBytes * 2 <= state.limits.bytes
+      && state.outputBytes * 2 + direct.length <= state.limits.bytes && state.images * 2 <= state.limits.images
+      && state.expansions * 2 <= state.limits.expansions;
+    const reusable = shared && state.outputBytes + direct.length <= SEARCH_REUSE_BYTES;
+    let searchOnly = false;
+    if (reusable) searchText = [root.text, ...directRows.map(row => row.text)].join(' ');
+    else if (search) {
+      // Long notes already watch each direct child's order. Reuse the index
+      // only if searching added no new entities (e.g. nested references).
+      const originalTargets = adapter.watchTargets().length;
       try {
         const parts = [root.text];
         for (const member of direct) {
@@ -178,12 +192,13 @@ function buildDeskFullPreview({ uid, adapter, rootString, search = false, limit 
         }
         searchText = parts.join(' '); if (bytes(searchText) > state.limits.bytes) fail();
       } catch (_error) { searchIncomplete = true; }
+      searchOnly = searchIncomplete || bytes(searchText) > SEARCH_REUSE_BYTES || adapter.watchTargets().length !== originalTargets;
     }
     const finalImages = stableImages(images);
     return { root: { status: root.status, text: root.text }, rows, images: finalImages, more,
       empty: !root.status && !root.text && !rows.length && !finalImages.length && !more,
       sourceUid, referenceUids: [...state.references], watchTargets: adapter.watchTargets(),
-      searchReady: search, searchText, searchIncomplete };
+      searchReady: search || reusable, searchOnly, searchText, searchIncomplete };
   } catch (error) {
     const failure = previewError(error.message); failure.watchTargets = adapter?.watchTargets?.() || [{ uid, fields: ['block/string', 'block/open', 'block/children'] }]; throw failure;
   }

@@ -154,6 +154,7 @@ export function createPlanWatchBridge({
   },
 } = {}) {
   const watches = new Map();
+  const sources = new Map();
   let destroyed = false;
   const hasAuthoritativeReader = typeof readString === 'function';
 
@@ -174,8 +175,9 @@ export function createPlanWatchBridge({
     try {
       watch.registered = Promise.resolve(
         addPullWatch.call(roam.data, pattern, entityLookup(uid), callback),
-      ).catch((error) => console.debug('[Nautilus Log] Plan Pull Watch unavailable', error));
+      ).catch((error) => { watch.failed = true; console.debug('[Nautilus Log] Plan Pull Watch unavailable', error); });
     } catch (error) {
+      watch.failed = true;
       console.debug('[Nautilus Log] Plan Pull Watch unavailable', error);
     }
     return watch;
@@ -183,12 +185,34 @@ export function createPlanWatchBridge({
 
   const removeWatch = (watch) => {
     if (!watch || watch.removing) return watch?.removing;
+    if (watch.release) return watch.release();
     const removePullWatch = roam?.data?.removePullWatch;
     if (typeof removePullWatch !== 'function' || !watch.registered) return undefined;
     watch.removing = Promise.resolve(watch.registered)
       .then(() => removePullWatch.call(roam.data, watch.pattern, entityLookup(watch.uid), watch.callback))
       .catch((error) => console.debug('[Nautilus Log] Plan Pull Watch cleanup failed', error));
     return watch.removing;
+  };
+
+  // Different plans can reference the same source. Share only the host
+  // subscription, never a snapshot, revision counter or recovery decision.
+  const watchSource = (uid, listener) => {
+    let entry = sources.get(uid);
+    if (!entry || entry.watch.failed) {
+      const listeners = new Set();
+      const watch = addWatch(SOURCE_WATCH_PATTERN, uid, () => {
+        for (const notify of [...listeners]) notify();
+      });
+      if (!watch) return null;
+      entry = { watch, listeners };
+      sources.set(uid, entry);
+    }
+    entry.listeners.add(listener);
+    return { release() {
+      if (!entry.listeners.delete(listener) || entry.listeners.size) return;
+      if (sources.get(uid) === entry) sources.delete(uid);
+      return removeWatch(entry.watch);
+    } };
   };
 
   const read = (uid) => {
@@ -230,7 +254,7 @@ export function createPlanWatchBridge({
   const syncEntityWatches = (uid, entry) => {
     const refresh = () => scheduleRead(uid, entry);
     const refreshReference = () => { entry.referenceRevision += 1; refresh(); };
-    const sync = (watchMap, targetUids, pattern, callback = refresh) => {
+    const sync = (watchMap, targetUids, subscribeTarget) => {
       for (const [targetUid, watch] of [...watchMap]) {
         if (targetUids.has(targetUid)) continue;
         watchMap.delete(targetUid);
@@ -238,15 +262,15 @@ export function createPlanWatchBridge({
       }
       for (const targetUid of targetUids) {
         if (watchMap.has(targetUid)) continue;
-        const watch = addWatch(pattern, targetUid, callback);
+        const watch = subscribeTarget(targetUid);
         if (watch) watchMap.set(targetUid, watch);
       }
     };
     const childUids = new Set((entry.snapshot?.['block/children'] || [])
       .map((child) => child?.['block/uid'])
       .filter(Boolean));
-    sync(entry.childWatches, childUids, CHILD_WATCH_PATTERN);
-    sync(entry.sourceWatches, referencedUids(entry.snapshot, readReferencedString), SOURCE_WATCH_PATTERN, refreshReference);
+    sync(entry.childWatches, childUids, target => addWatch(CHILD_WATCH_PATTERN, target, refresh));
+    sync(entry.sourceWatches, referencedUids(entry.snapshot, readReferencedString), target => watchSource(target, refreshReference));
   };
 
   const remove = (uid, entry) => {

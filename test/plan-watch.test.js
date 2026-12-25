@@ -32,6 +32,42 @@ test('a watch burst reads only the latest plan once after leaving the input turn
   bridge.destroy();
 });
 
+test('two plans share a reference watch until the last consumer leaves', async () => {
+  const { createPlanWatchBridge } = await loadExtension('shared-reference-watch');
+  const adds = [], removes = [], seen = [], jobs = [];
+  let text = 'Original', release;
+  const bridge = createPlanWatchBridge({
+    readString: () => text,
+    schedule: fn => { jobs.push(fn); return () => {}; },
+    roam: { data: {
+      pull: (_, [, uid]) => ({ ':block/uid': uid, ':block/string': 'Plan', ':block/children': [
+        { ':block/uid': `child-${uid}`, ':block/order': 0, ':block/string': '((source-task))' },
+      ] }),
+      addPullWatch: (pattern, lookup, callback) => {
+        if (!lookup.includes('source-task')) return;
+        adds.push([pattern, lookup, callback]);
+        return new Promise(resolve => { release = resolve; });
+      },
+      removePullWatch: (...args) => { if (args[1].includes('source-task')) removes.push(args); },
+    } },
+  });
+  const listen = uid => bridge.subscribe(uid, snapshot => {
+    seen.push([uid, snapshot['block/children'][0]['block/refs'][0]['block/string']]);
+  }, { emitInitial: false });
+  const first = listen('plan-a'), second = listen('plan-b');
+  assert.equal(adds.length, 1);
+  const changed = adds[0][2];
+  text = 'Both'; changed(); changed(); jobs.splice(0).forEach(fn => fn());
+  first();
+  text = 'Second'; changed(); jobs.splice(0).forEach(fn => fn());
+  assert.deepEqual(seen, [['plan-a', 'Both'], ['plan-b', 'Both'], ['plan-b', 'Second']]);
+  second(); bridge.destroy(); changed();
+  assert.equal(jobs.length, 0);
+  assert.equal(removes.length, 0);
+  release(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(removes, adds);
+});
+
 test('shared Plan watcher publishes moved daily wrappers without duplicate subscribers', async () => {
   const extension = await loadExtension('plan-watch');
   const calls = { add: [], remove: [], pull: 0 };

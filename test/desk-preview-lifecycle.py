@@ -715,6 +715,75 @@ def late_editor(page, images):
     return {'lateNativeMountCleaned': True, 'graphWrites': 0}
 
 
+def search_api_budget(page, images):
+    prepare(page)
+    page.evaluate('''() => {
+      const a = deskHarness.api;
+      a.addChild('budget-child', 'task-3', 'Short card needle');
+      a.addChild('budget-grandchild', 'budget-child', 'Grandchild only');
+      a.addChild('budget-embed', 'plan-desk', '{{embed-path: ((outside-source)) closed}}');
+    }''')
+    def counters():
+        return page.evaluate('''() => {
+          const {reads,watchEvents,writes}=deskHarness.api.stats;
+          return [reads.length,watchEvents.length,writes.length];
+        }''')
+    def delta(start):
+        settle(page)
+        return [a-b for a,b in zip(counters(),start)]
+    initial = counters()
+    open_desk(page); all_loaded(page)
+    total = page.locator('.nautilus-desk__card').count()
+    opened = delta(initial)
+    start = counters()
+    for i in range(6):
+        text = f'Short card needle {i}'
+        page.evaluate('text=>deskHarness.api.setString("budget-child",text)', text)
+        expect(card(page).locator('.rm-desk-tile__text').first).to_have_text(text)
+    edits = delta(start)
+    search = page.get_by_role('textbox', name='Search Desk', exact=True)
+    start = counters()
+    for turn in range(3):
+        turn_start = counters()
+        search.fill('needle 5')
+        expect(page.locator('.nautilus-desk__card')).to_have_count(1)
+        expect(card(page)).to_be_visible()
+        search.fill('Grandchild only')
+        expect(page.locator('.nautilus-desk__card')).to_have_count(0)
+        search.fill('第 20 轮提示词')
+        expect(page.locator('.nautilus-desk__card')).to_have_count(1)
+        expect(card(page, 'task-0')).to_be_visible()
+        search.fill('')
+        expect(page.locator('.nautilus-desk__card')).to_have_count(total)
+        page.wait_for_function('''()=>[...document.querySelectorAll('.nautilus-desk__card')].every(el=>el.dataset.previewState==='ready')''')
+        if turn > 0:
+            assert delta(turn_start) == [0, 0, 0], 'warm search must not call Roam'
+    toggles = delta(start)
+    page.evaluate('()=>deskHarness.api.setString("task-0-note-19", "Fresh tail content")')
+    settle(page)
+    search.fill('Fresh tail content')
+    expect(page.locator('.nautilus-desk__card')).to_have_count(1)
+    expect(card(page, 'task-0')).to_be_visible()
+    search.fill('第 20 轮提示词')
+    expect(page.locator('.nautilus-desk__card')).to_have_count(0)
+    search.fill('')
+    settle(page)
+    start = counters()
+    page.evaluate('()=>deskHarness.api.setTitle("external-page", "New fixture title")')
+    expect(card(page, 'budget-embed')).to_contain_text('New fixture title')
+    renamed = delta(start)
+    start = counters()
+    page.get_by_role('button', name='Open Desk', exact=True).click()
+    page.wait_for_function('()=>deskHarness.api.stats.watches===0')
+    closed = delta(start)
+    result = dict(cards=total, opened=opened, edits=edits, search=toggles, renamed=renamed, closed=closed)
+    print('API counts [pull, watch changes, writes]:', result)
+    assert edits == [18, 0, 0], result
+    assert toggles[0] <= 42 and toggles[1] <= 18 and toggles[2] == 0, result
+    assert renamed == [1, 0, 0], result
+    return result
+
+
 def stable_watch_updates(page, images):
     prepare(page)
     page.evaluate('''() => {
@@ -1253,7 +1322,8 @@ def run():
               ('watch-rejected-result', lambda p, i: watch_teardown(p, i, 'destroy', 'reject')),
               ('watch-reopen-before-settlement', watch_reopen),
               ('watch-admission-reread', admission_reread), ('watch-page-title', page_title_watch),
-              ('watch-rejection-retry', rejected_preview_retry), ('watch-stable-updates', stable_watch_updates)]
+              ('watch-rejection-retry', rejected_preview_retry), ('watch-stable-updates', stable_watch_updates),
+              ('search-api-budget', search_api_budget)]
     cases += [(f'late-image-{mode}', lambda p, i, mode=mode: late_image(p, i, mode)) for mode in ['fold', 'off', 'destroy']]
     cases += [(f'live-focus-{mode}', lambda p, i, mode=mode: live_focus_preview(p, i, mode))
               for mode in ['task', 'draft', 'no-observer', 'search']]
